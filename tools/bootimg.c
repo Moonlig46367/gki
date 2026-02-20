@@ -9,9 +9,11 @@
 #include "common.h"
 #include "lib/lz4/lz4.h"
 #include "lib/lz4/lz4frame.h"
+#include "lib/lz4/lz4hc.h"
 #include "lib/bz2/bzlib.h"
 #include "lib/xz/xz.h"
-
+#include "lib/sha/sha256.h"
+#include "lib/sha/sha1.h"
 // #include "lib/zstd/zstd.h"
 
 
@@ -57,6 +59,17 @@ static void *my_memmem(const void *haystack, size_t haystacklen,
     return NULL;
 }
 
+int is_sha256(uint32_t id[8]) {
+    if ((id[0] | id[1] | id[2] | id[3] | id[4] | id[5]) == 0) {
+        return 1;
+    }
+    if (id[6] != 0 || id[7] != 0) {
+        return 2;
+    }
+    
+    return 0;
+}
+
 static int find_dtb_offset(const uint8_t *buf, unsigned int sz) {
     if (!buf || sz < sizeof(struct fdt_header)) return -1;
     const uint8_t *curr = buf;
@@ -97,7 +110,7 @@ int write_data_to_file(const char *path, const void *data, size_t size) {
 
 int compress_gzip(const uint8_t *in_data, size_t in_size, uint8_t **out_data, uint32_t *out_size) {
     z_stream strm = {0};
-    if (deflateInit2(&strm, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 16 + MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) 
+    if (deflateInit2(&strm, 9, Z_DEFLATED, 16 + MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) 
         return -1;
 
     uint32_t max_out_size = deflateBound(&strm, in_size);
@@ -173,33 +186,76 @@ int compress_lz4(const uint8_t *in_data, size_t in_size, uint8_t **out_data, uin
     *out_size = (uint32_t)compressed_size;
     return 0;
 }
-int compress_lz4_le(const uint8_t *in_data, size_t in_size, uint8_t **out_data, uint32_t *out_size) {
-    int max_block_size = LZ4_compressBound((int)in_size);
+int compress_lz4_le(
+    const uint8_t *in_data,
+    size_t in_size,
+    uint8_t **out_data,
+    uint32_t *out_size,
+    compress_head k_head
+) {
 
-    uint32_t total_max_size = 4 + max_block_size;
-    *out_data = (uint8_t *)malloc(total_max_size);
-    if (!*out_data) {
-        return -1;
-    }
+    size_t max_blocks =
+        (in_size + LZ4_BLOCK_SIZE - 1) / LZ4_BLOCK_SIZE;
+    // uint32_t max_blocks_1 =
+    //   ((uint32_t)k_head.magic[4])
+    // | ((uint32_t)k_head.magic[5] << 8)
+    // | ((uint32_t)k_head.magic[6] << 16)
+    // | ((uint32_t)k_head.magic[7] << 24);
+    tools_logi("Calculated max blocks: %zu\n", max_blocks);
+    size_t max_out =
+        sizeof(uint32_t) +                         // MAGIC
+        max_blocks * (sizeof(uint32_t) +           // block header
+        LZ4_compressBound(LZ4_BLOCK_SIZE));
 
-    (*out_data)[0] = 0x02;
-    (*out_data)[1] = 0x21;
-    (*out_data)[2] = 0x4C;
-    (*out_data)[3] = 0x18;
-
-    int compressed_bytes = LZ4_compress_default(
-        (const char*)in_data, 
-        (char*)(*out_data + 4), 
-        (int)in_size, 
-        max_block_size
-    );
-    if (compressed_bytes <= 0) {
-        free(*out_data);
-        *out_data = NULL;
+    uint8_t *out = malloc(max_out);
+    if (!out) {
+        tools_loge("Failed to allocate memory for LZ4 compression,size: %zu\n",max_out);
         return -2;
     }
-    *out_size = 4 + (uint32_t)compressed_bytes;
-    return 0; 
+
+    size_t out_off = 0;
+
+    /* write MAGIC */
+    uint32_t magic = LZ4_MAGIC;
+    memcpy(out + out_off, &magic, sizeof(magic));
+    out_off += sizeof(magic);
+
+    size_t in_off = 0;
+
+    while (in_off < in_size) {
+        size_t chunk_size = in_size - in_off;
+        if (chunk_size > LZ4_BLOCK_SIZE)
+            chunk_size = LZ4_BLOCK_SIZE;
+
+        int max_dst = LZ4_compressBound((int)chunk_size);
+
+        int compressed = LZ4_compress_HC(
+            (const char *)(in_data + in_off),
+            (char *)(out + out_off + sizeof(uint32_t)),
+            (int)chunk_size,
+            max_dst,
+            LZ4HC_CLEVEL
+        );
+
+        if (compressed <= 0) {
+            tools_loge("LZ4 compression failed for block at offset %zu\n", in_off);
+            free(out);
+            return -3;
+        }
+
+        /* write compressed block size */
+        uint32_t csz = (uint32_t)compressed;
+        memcpy(out + out_off, &csz, sizeof(csz));
+        out_off += sizeof(uint32_t);
+
+        /* advance over compressed data */
+        out_off += compressed;
+        in_off += chunk_size;
+    }
+
+    *out_data = out;
+    *out_size = (uint32_t)out_off;
+    return 0;
 }
 
 // int compress_zstd(const uint8_t *in_data, size_t in_size, uint8_t **out_data, uint32_t *out_size) {
@@ -310,7 +366,7 @@ int auto_depress(const uint8_t *data, size_t size, const char *out_path) {
     compress_head k_head;
     memcpy(&k_head, data, sizeof(k_head));
     int method = detect_compress_method(k_head);
-
+    tools_logi("Auto-detect compression method: %d\n", method);
     
     if (method == 1) { //Gzip
         tools_logi("Detected GZIP compressed kernel.\n");
@@ -351,29 +407,104 @@ int auto_depress(const uint8_t *data, size_t size, const char *out_path) {
             return 0;
         }
     }
+    
+    if (method == 3) {
+        tools_logi("Probing LZ4 Legacy (block-based)...\n");
 
-    if (method == 3) { 
-        tools_logi("Detected LZ4 Legacy. Decompressing with LZ4 Block API...\n");
+        const uint8_t *p   = (const uint8_t *)data;
+        const uint8_t *end = p + size;
 
-        const char* compressed_ptr = (const char*)data + 4;
-        int compressed_size = (int)size - 4;
 
-        size_t dstCapacity = 64 * 1024 * 1024;
-        void* dst = malloc(dstCapacity);
-        if (!dst) return -1;
+        if (size < 4)
+            goto not_lz4;
 
-        int ret = LZ4_decompress_safe(compressed_ptr, (char*)dst, compressed_size, (int)dstCapacity);
 
-        if (ret < 0) {
-            tools_loge("LZ4 Legacy decompression failed.\n");
-            free(dst);
-            return -1;
-        } else {
-            tools_logi("Decompressed: %d bytes\n", ret);
-            write_data_to_file(out_path, (uint8_t*)dst, (uint32_t)ret);
-            free(dst);
-            return 0;
+        if (*(uint32_t *)p != LZ4_MAGIC)
+            goto not_lz4;
+
+        p += 4;  
+
+        size_t out_cap = 64 * 1024 * 1024;
+        uint8_t *out = malloc(out_cap);
+        if (!out)
+            goto not_lz4;
+
+        size_t out_off = 0;
+
+        uint8_t *block_out = malloc(LZ4_BLOCK_SIZE);
+        if (!block_out) {
+            free(out);
+            goto not_lz4;
         }
+
+        int decoded_any = 0;
+        while (1) {
+            uint32_t block_size;
+
+            if (p + 4 > end)
+                break; 
+
+            memcpy(&block_size, p, 4);
+            p += 4;
+
+            if (block_size == 0)
+                break;
+
+            if (block_size > LZ4_compressBound(LZ4_BLOCK_SIZE))
+                goto fail;
+
+            if (p + block_size > end)
+                goto fail;
+
+            int decoded = LZ4_decompress_safe(
+                (const char *)p,
+                (char *)block_out,
+                (int)block_size,
+                LZ4_BLOCK_SIZE
+            );
+
+            if (decoded < 0)
+                goto fail;
+
+            decoded_any = 1;
+
+            if (out_off + (size_t)decoded > out_cap) {
+                size_t new_cap = out_cap * 2;
+                while (new_cap < out_off + (size_t)decoded)
+                    new_cap *= 2;
+
+                uint8_t *tmp = realloc(out, new_cap);
+                if (!tmp)
+                    goto fail;
+
+                out = tmp;
+                out_cap = new_cap;
+            }
+
+            memcpy(out + out_off, block_out, (size_t)decoded);
+            out_off += (size_t)decoded;
+
+            p += block_size;
+        }
+
+
+        if (!decoded_any)
+            goto fail;
+
+        tools_logi("LZ4 block decompressed: %zu bytes\n", out_off);
+        write_data_to_file(out_path, out, (uint32_t)out_off);
+
+        free(block_out);
+        free(out);
+        return 0;
+
+    fail:
+        free(block_out);
+        free(out);
+
+    not_lz4:
+        
+        tools_logi("Not LZ4 block format, fallback.\n");
     }
 
     // till now no kernel use this
@@ -489,12 +620,16 @@ int extract_kernel(const char *bootimg_path) {
         return -2;
     }
 
-    uint32_t kernel_offset = hdr.page_size;
+    uint32_t page_size = hdr.page_size;
+    uint32_t kernel_offset = page_size; // Kernel starts after the first page
     if (hdr.unused[0] >= 3) {
         kernel_offset = 4096;
     }
+    if (hdr.unused[0] > 10) {
+        kernel_offset = page_size;
+    }
 
-    tools_logi("Kernel size: %d, Offset: %d\n", hdr.kernel_size, kernel_offset);
+    tools_logi("Kernel size: %d,Header Version: %d, Offset: %d\n", hdr.kernel_size, hdr.unused[0], kernel_offset);
 
     uint8_t *kernel_data = malloc(hdr.kernel_size);
     if (!kernel_data) {
@@ -515,10 +650,14 @@ int extract_kernel(const char *bootimg_path) {
 int detect_compress_method(compress_head data) {
     // 1. GZIP / ZOPFLI (1F 8B)
     if (data.magic[0] == 0x1F && data.magic[1] == 0x8B) return 1;
-
+    if (data.magic[0] == 0x1F && data.magic[1] == 0x9E) return 1;
     // 2. LZ4 (04 22 4D 18 is Frame )
     if (data.magic[0] == 0x04 && data.magic[1] == 0x22 && 
         data.magic[2] == 0x4D && data.magic[3] == 0x18) return 2;
+
+    if (data.magic[0] == 0x03 && data.magic[1] == 0x21 && 
+        data.magic[2] == 0x4C && data.magic[3] == 0x18) return 2;
+
     // LZ4 Legacy (02 21 4C 18)
     if (data.magic[0] == 0x02 && data.magic[1] == 0x21 && 
         data.magic[2] == 0x4C && data.magic[3] == 0x18) return 3;
@@ -552,6 +691,7 @@ int repack_bootimg(const char *orig_boot_path,
 
     struct boot_img_hdr hdr;
     struct avb_footer avb;
+    uint32_t extracted_size = 0;
     fread(&hdr, sizeof(hdr), 1, f_orig);
 
     if (memcmp(hdr.magic, "ANDROID!", 8) != 0) {
@@ -563,15 +703,19 @@ int repack_bootimg(const char *orig_boot_path,
     fseek(f_orig, 0, SEEK_END);
     long total_size = ftell(f_orig);
 
+    uint32_t avb_size = 0;
     //uint8_t *foot_buf = NULL;
     //foot_buf = malloc(64);
-    fseek(f_orig, total_size-64, SEEK_SET);
+    fseek(f_orig, total_size-sizeof(avb), SEEK_SET);
     fread(&avb, sizeof(avb), 1, f_orig);
 
     uint32_t header_ver = hdr.unused[0]; 
+    if (header_ver > 10){header_ver = 0;extracted_size = hdr.unused[0];}
+    //if (header_ver == 0){tools_loge_exit("we don't support this device any more\n");}
     uint32_t page_size = (header_ver >= 3) ? 4096 : hdr.page_size;
     uint32_t fmt_size =  (header_ver >= 3) ? hdr.kernel_addr : hdr.ramdisk_size;
-    tools_logi("Header Version: %u, Page Size: %u\n", header_ver, page_size);
+
+    tools_logi("Header Version: %u, Page Size: %u, fmt_size: %u\n", header_ver, page_size,fmt_size);
 
     uint8_t *old_k_full = malloc(hdr.kernel_size);
     fseek(f_orig, page_size, SEEK_SET);
@@ -624,7 +768,7 @@ int repack_bootimg(const char *orig_boot_path,
     }
     if (method == 3) { 
         tools_logi("Compressing new kernel with LZ4 Legacy...\n");
-        if (compress_lz4_le(raw_k_buf, raw_k_size, &compressed_buf, &final_k_size) == 0) {
+        if (compress_lz4_le(raw_k_buf, raw_k_size, &compressed_buf, &final_k_size, k_head) == 0) {
             final_k_buf = compressed_buf;
         }
     }
@@ -668,29 +812,127 @@ int repack_bootimg(const char *orig_boot_path,
             return -1;
         }
     }
-
+    tools_logi("Final kernel size after compression (if applied): %u bytes\n", final_k_size);
     uint32_t old_k_aligned = ALIGN(hdr.kernel_size, page_size);
     uint32_t rest_data_offset = page_size + old_k_aligned;
     uint32_t rest_data_size = (total_size > rest_data_offset) ? (total_size - rest_data_offset) : 0;
-
+    hdr.kernel_size = final_k_size + dtb_size;
+    uint32_t checksum_aligned = ALIGN(fmt_size , page_size);
+    uint8_t *rest_buf_tmp = NULL;
     uint8_t *rest_buf = NULL;
+    uint32_t rest_buf_offset  = 0;
     if (rest_data_size > 0) {
-        rest_buf = malloc(rest_data_size);
+        rest_buf_tmp = malloc(rest_data_size);
         fseek(f_orig, rest_data_offset, SEEK_SET);
-        fread(rest_buf, 1, rest_data_size, f_orig);
+        fread(rest_buf_tmp, 1, rest_data_size-sizeof(avb), f_orig);
+        for (int32_t i = (int32_t)rest_data_size - 1; i >= 0; i--) {
+            if (rest_buf_tmp[i] != 0) {
+                rest_buf_offset = (uint32_t)(i + 1);
+                break;
+            }
+        }
+        if (rest_buf_offset > rest_data_size / 3 * 2){
+            tools_logi("warning: overload size of rest data, kptools may crash,Rest data size: %u bytes, Actual used size: %u bytes\n", rest_data_size, rest_buf_offset);
+            
+            rest_buf = rest_buf_tmp;
+            rest_data_size = rest_buf_offset + sizeof(avb);
+
+        }else{
+            rest_buf = malloc(rest_buf_offset);
+            memcpy(rest_buf, rest_buf_tmp, rest_buf_offset);
+            tools_logi("Rest data size: %u bytes, Actual used size: %u bytes\n", rest_data_size, rest_buf_offset);
+            rest_data_size = rest_buf_offset;
+            free(rest_buf_tmp);
+        }
+
     }
     fclose(f_orig);
 
+    uint32_t use_sha256 = is_sha256(hdr.id);
+    int len = use_sha256 ? SHA256_BLOCK_SIZE : SHA1_BLOCK_SIZE;
+    BYTE buf[len];
+    if (use_sha256 != 1 || header_ver <= 3) {
 
+        if (use_sha256){
+            SHA256_CTX ctx;
+            sha256_init(&ctx);
+            sha256_update(&ctx, (const BYTE *)final_k_buf, hdr.kernel_size);
+            sha256_update(&ctx, (const BYTE *)&hdr.kernel_size, 4);
+            sha256_update(&ctx, (const BYTE *)rest_buf, fmt_size);
+            sha256_update(&ctx, (const BYTE *)&fmt_size, sizeof(fmt_size));
+
+            sha256_update(&ctx, (const BYTE *)rest_buf + checksum_aligned, hdr.second_size);
+            sha256_update(&ctx, (const BYTE *)&hdr.second_size, 4);
+            tools_logi("second_size=%d\n",hdr.second_size);
+            if (hdr.second_size > 0){
+                checksum_aligned += ALIGN(hdr.second_size , page_size);
+            }
+            //to do extra data
+            if (extracted_size) {
+                tools_logi("extracted_size=%d\n",extracted_size);
+                sha256_update(&ctx, (const BYTE *)rest_buf + checksum_aligned, page_size);
+                sha256_update(&ctx, (const BYTE *)&extracted_size, 4);
+                checksum_aligned += ALIGN(extracted_size , page_size);
+            }
+            if (header_ver == 1 || header_ver == 2){
+                tools_logi("recovery_dtbo_size=%d\n",hdr.recovery_dtbo_size);
+                sha256_update(&ctx, (const BYTE *)rest_buf + checksum_aligned, hdr.recovery_dtbo_size);
+                sha256_update(&ctx, (const BYTE *)&hdr.recovery_dtbo_size, 4);
+                checksum_aligned += ALIGN(hdr.recovery_dtbo_size , page_size);
+            }
+            if (header_ver == 2){
+                tools_logi("dtb_size=%d\n",hdr.dtb_size);
+                sha256_update(&ctx, (const BYTE *)rest_buf + checksum_aligned, hdr.dtb_size);
+                sha256_update(&ctx, (const BYTE *)&hdr.dtb_size, 4);
+            }
+            
+            sha256_final(&ctx, buf);
+            memcpy(hdr.id, buf, 32);
+        }else{
+            SHA1_CTX ctx;
+            sha1_init(&ctx);
+            sha1_update(&ctx, (const BYTE *)final_k_buf, hdr.kernel_size);
+            sha1_update(&ctx, (const BYTE *)&hdr.kernel_size, 4);
+            sha1_update(&ctx, (const BYTE *)rest_buf, fmt_size);
+            sha1_update(&ctx, (const BYTE *)&fmt_size, sizeof(fmt_size));
+            
+            
+            sha1_update(&ctx, (const BYTE *)rest_buf + checksum_aligned, hdr.second_size);
+            sha1_update(&ctx, (const BYTE *)&hdr.second_size, 4);
+            if (hdr.second_size > 0){
+                checksum_aligned += ALIGN(hdr.second_size , page_size);
+            }
+            tools_logi("second_size=%d,offset=%d\n",hdr.second_size, checksum_aligned+rest_data_offset);
+            //to do extra data
+            if (extracted_size) {
+                tools_logi("extracted_size=%d,offset=%d\n",extracted_size, checksum_aligned+rest_data_offset);
+                sha1_update(&ctx, (const BYTE *)rest_buf + checksum_aligned, page_size);
+                sha1_update(&ctx, (const BYTE *)&extracted_size, 4);
+                checksum_aligned += ALIGN(extracted_size , page_size);
+            }
+
+            if (header_ver == 1 || header_ver == 2){
+                tools_logi("recovery_dtbo_size=%d,offset=%d\n",hdr.recovery_dtbo_size, checksum_aligned+rest_data_offset);
+                sha1_update(&ctx, (const BYTE *)rest_buf + checksum_aligned, hdr.recovery_dtbo_size);
+                sha1_update(&ctx, (const BYTE *)&hdr.recovery_dtbo_size, 4);
+                checksum_aligned += ALIGN(hdr.recovery_dtbo_size , page_size);
+            }
+            
+            if (header_ver == 2){
+                tools_logi("dtb_size=%d,dtb_addr=%lu\n",hdr.dtb_size,hdr.dtb_addr);
+                sha1_update(&ctx, (const BYTE *)rest_buf + checksum_aligned, hdr.dtb_size);
+                sha1_update(&ctx, (const BYTE *)&hdr.dtb_size, 4);
+            }
+            
+            sha1_final(&ctx, buf);
+            memcpy(hdr.id, buf, 20);
+        }
+    }
     FILE *f_out = fopen(out_boot_path, "wb");
     if (!f_out) { return -4; }
 
-    hdr.kernel_size = final_k_size + dtb_size;
-    uint32_t avb_size = (final_k_size + dtb_size + fmt_size + 0x1000)& 0xFFFFFF00;
-    avb.data_size1 = XXH_swap32(avb_size);
-    avb.data_size2 = XXH_swap32(avb_size);
-    fwrite(&hdr, sizeof(hdr), 1, f_out);
 
+    fwrite(&hdr, sizeof(hdr), 1, f_out);
     fseek(f_out, page_size, SEEK_SET);
 
 
@@ -703,21 +945,72 @@ int repack_bootimg(const char *orig_boot_path,
     uint32_t new_k_total_aligned = ALIGN(hdr.kernel_size, page_size);
     fseek(f_out, page_size + new_k_total_aligned, SEEK_SET);
     //tools_logi("rest_data_size=%d,total_size=%d,rest_data_offset=%d,now=%d\n",rest_data_size , total_size , rest_data_offset,page_size + new_k_total_aligned);
+    //const uint8_t avb_magic[] = "AVB0";
+    uint8_t avb_sig[] = {
+        0x41,0x56,0x42,0x30,
+        0x00,0x00,0x00,0x01,
+        0x00,0x00,0x00,0x00,
+        0x00,0x00,0x00,0x00,
+        0x00,0x00,0x00
+    };
+
+
     if (rest_buf) {
+        uint8_t *avb_ptr = my_memmem(rest_buf, rest_data_size, avb_sig, sizeof(avb_sig));
+
+        if (!avb_ptr) {
+            avb_sig[18] = 0x01; // Try next version
+            avb_ptr = my_memmem(rest_buf, rest_data_size, avb_sig, sizeof(avb_sig));
+        }
+        if (!avb_ptr) {
+            avb_sig[18] = 0x02; // Try next version
+            avb_ptr = my_memmem(rest_buf, rest_data_size, avb_sig, sizeof(avb_sig));
+        }
+        if (avb_ptr) {
+            uint8_t *last_avb = NULL;
+            uint8_t *search_ptr = avb_ptr;
+            while (search_ptr) {
+                last_avb = search_ptr;
+                tools_logi("Found AVB footer in rest data.%p\n", search_ptr);
+                uint32_t offset = (uint32_t)(search_ptr - rest_buf) + sizeof(avb_sig);
+                if (offset >= rest_data_size)
+                    break;
+
+                search_ptr = my_memmem(
+                    rest_buf + offset,
+                    rest_data_size - offset,
+                    avb_sig,
+                    sizeof(avb_sig)
+                );
+            }
+            avb_ptr = last_avb;
+
+        }
+
+        if (avb_ptr) {
+            size_t avb_offset = avb_ptr - rest_buf;
+            tools_logi("avb_offset=%zu\n",avb_offset);
+            uint32_t avb_size = page_size + avb_offset + new_k_total_aligned;
+            avb.data_size1 = XXH_swap32(avb_size);
+            avb.data_size2 = XXH_swap32(avb_size);
+        }
         if (rest_data_size > total_size - page_size - new_k_total_aligned){
-            fwrite(rest_buf, 1, total_size - page_size - new_k_total_aligned -64, f_out);
+            total_size = ALIGN(page_size + new_k_total_aligned + rest_data_size, page_size); // when rest data is larger than original, we need to expand the total size to fit it
+            fwrite(rest_buf, 1, total_size - page_size - new_k_total_aligned -sizeof(avb), f_out);
             fwrite(&avb, sizeof(avb), 1, f_out);
         }else{
-            fwrite(rest_buf, 1, rest_data_size - 64 , f_out);
-            fwrite(&avb, sizeof(avb), 1, f_out);
+            fwrite(rest_buf, 1, rest_data_size, f_out);
         }
     }
+    
+
+
+    long current_pos = ftell(f_out);
 
     //  Padding
-    long current_pos = ftell(f_out);
     //tools_logi("current_post=%d,total_size=%d\n",current_pos,total_size);
-    if (current_pos < total_size - 64) {
-        uint32_t padding = total_size - current_pos - 64;
+    if (current_pos < total_size - sizeof(avb)) {
+        uint32_t padding = total_size - current_pos - sizeof(avb);
         uint8_t *zero_pad = calloc(1, padding);
         fwrite(zero_pad, 1, padding, f_out);
         free(zero_pad);
@@ -731,5 +1024,27 @@ int repack_bootimg(const char *orig_boot_path,
     if (rest_buf) free(rest_buf);
 
     tools_logi("Repack completed: %s\n", out_boot_path);
+    return 0;
+}
+int cacluate_sha1(const char *file) {
+    FILE *fp = fopen(file, "rb");
+    if (!fp) {
+        return -1;
+    }
+    SHA1_CTX ctx;
+    sha1_init(&ctx);
+
+    uint8_t *buffer = malloc(409600);
+    size_t bytesRead;
+    while ((bytesRead = fread(buffer, 1, sizeof(buffer), fp)) > 0) {
+        sha1_update(&ctx, buffer, bytesRead);
+    }
+    fclose(fp);
+    uint8_t hash[SHA1_BLOCK_SIZE];
+    sha1_final(&ctx, hash);
+    free(buffer);
+    for (int i = 0; i < 20; i++) { 
+        printf("%02x", hash[i]);
+    }
     return 0;
 }
